@@ -189,8 +189,10 @@ jobs:
                   document = load_document(data, path)
                   if path.startswith("project/requirements/"):
                       parts = PurePosixPath(path).parts
-                      require(len(parts) == 5 and parts[-1] == "requirement.yaml",
-                              f"{path}: expected project/requirements/<domain>/<ID>-<slug>/requirement.yaml")
+                      require(len(parts) >= 5 and parts[-1] == "requirement.yaml",
+                              f"{path}: expected project/requirements/<domain>[/<sub-feature>...]/<ID>-<slug>/requirement.yaml")
+                      require(all(re.fullmatch(r"[a-z][a-z0-9]*(?:_[a-z0-9]+)*", part) for part in parts[3:-2]),
+                              f"{path}: sub-feature directories must be lowercase snake_case")
                       match = re.fullmatch(r"([A-Z]{2,}-[0-9]{3,})-[a-z0-9]+(?:-[a-z0-9]+)*", parts[-2])
                       require(match is not None, f"{path}: invalid requirement directory")
                       mapping(document, {"id"}, {"title", "origin", "resource", "description", "enabled", "assurances"}, path)
