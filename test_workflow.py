@@ -107,6 +107,13 @@ class PackageTests(unittest.TestCase):
         self.commit()
         self.assertTrue(self.pack().exists())
 
+    def test_accept_numbered_sub_feature_directories(self):
+        nested = pathlib.Path("project/requirements/test/01_numbered/02_deep_feature/APP-002-nested")
+        nested.mkdir(parents=True)
+        nested.joinpath("requirement.yaml").write_text("id: APP-002\n")
+        self.commit()
+        self.assertTrue(self.pack().exists())
+
     def test_reject_invalid_sub_feature_directory(self):
         nested = pathlib.Path("project/requirements/test/Sub-Feature/APP-002-nested")
         nested.mkdir(parents=True)
