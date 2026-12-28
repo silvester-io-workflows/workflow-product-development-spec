@@ -25,7 +25,7 @@ class PackageTests(unittest.TestCase):
         subprocess.run(["git", "init", "-q"], check=True)
         self.requirement = pathlib.Path("project/requirements/test/APP-001-demo")
         self.requirement.mkdir(parents=True)
-        pathlib.Path("project/vision.yaml").write_text("vision: {}\n")
+        pathlib.Path("project/vision.yaml").write_text("vision: {description: demo}\n")
         self.requirement.joinpath("requirement.yaml").write_text(
             "id: APP-001\nassurances:\n- name: behavior.gherkin\n  parameters:\n"
             "    suiteId: abcdef123456\n    feature: browser.feature\n")
@@ -55,7 +55,7 @@ class PackageTests(unittest.TestCase):
             self.assertTrue(all(hashlib.sha256(package.read(path)).hexdigest() == digest for path, digest in manifest["files"].items()))
         previous = artifact.read_bytes()
         self.assertEqual(previous, self.pack().read_bytes())
-        pathlib.Path("project/vision.yaml").write_text("vision: {name: changed}\n")
+        pathlib.Path("project/vision.yaml").write_text("vision: {description: changed}\n")
         self.commit()
         second = self.pack()
         self.assertNotEqual(artifact.name, second.name)
@@ -68,10 +68,42 @@ class PackageTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "Not a regular Git file"):
             self.pack()
 
+    def test_reject_invalid_gherkin(self):
+        self.feature.write_text("Feature: Test\n  Then invalid outside a scenario\n")
+        self.commit()
+        with self.assertRaisesRegex(ValueError, "executable scenario"):
+            self.pack()
+
+    def test_reject_missing_resource_reference(self):
+        with self.requirement.joinpath("requirement.yaml").open("a") as requirement:
+            requirement.write("resource: missing\n")
+        self.commit()
+        with self.assertRaisesRegex(ValueError, "unknown resource"):
+            self.pack()
+
+    def test_reject_duplicate_yaml_keys(self):
+        with self.requirement.joinpath("requirement.yaml").open("a") as requirement:
+            requirement.write("id: APP-001\n")
+        self.commit()
+        with self.assertRaisesRegex(ValueError, "unique strings"):
+            self.pack()
+
+    def test_reject_unreferenced_feature(self):
+        self.requirement.joinpath("orphan.feature").write_bytes(self.feature.read_bytes())
+        self.commit()
+        with self.assertRaisesRegex(ValueError, "Unreferenced canonical feature"):
+            self.pack()
+
+    def test_accept_unknown_assurance_contract(self):
+        with self.requirement.joinpath("requirement.yaml").open("a") as requirement:
+            requirement.write("- name: entirely.new-assurance\n  parameters: {someUnknownParameter: true}\n")
+        self.commit()
+        self.assertTrue(self.pack().exists())
+
     def test_reject_duplicate_suite(self):
         path = self.requirement.parent / "APP-002-demo"
         path.mkdir()
-        path.joinpath("requirement.yaml").write_bytes(self.requirement.joinpath("requirement.yaml").read_bytes())
+        path.joinpath("requirement.yaml").write_text(self.requirement.joinpath("requirement.yaml").read_text().replace("APP-001", "APP-002"))
         path.joinpath("browser.feature").write_bytes(self.feature.read_bytes())
         self.commit()
         with self.assertRaisesRegex(ValueError, "Duplicate suite ID"):

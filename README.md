@@ -1,8 +1,15 @@
 # Product Development specification workflow
 
-Publishes one content-only NuGet package per validated main-branch Product Definition commit in an `application-*-project` repository. The publishing job runs in the caller's repository, uses its GitHub token, and does not execute repository code or require AO tooling.
+Owns the versioned Product Definition authoring and distribution contract. Validates any `application-*-project` commit without executing repository code or requiring any consumer's CLI. When called with publishing enabled, creates one content-only NuGet package per validated main-branch commit.
 
 ```yaml
+  validate:
+    permissions:
+      contents: read
+    uses: silvester-io-workflows/workflow-product-development-spec/.github/workflows/publish.yaml@v1
+    with:
+      revision: ${{ github.event.pull_request.head.sha || github.sha }}
+
   publish:
     needs: validate
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
@@ -12,9 +19,22 @@ Publishes one content-only NuGet package per validated main-branch Product Defin
     uses: silvester-io-workflows/workflow-product-development-spec/.github/workflows/publish.yaml@v1
     with:
       revision: ${{ github.sha }}
+      publish: true
 ```
 
-For a same-workflow token-driven merge, call this workflow after that merge with the successful merge response's exact commit SHA. A push caused by GITHUB_TOKEN does not start another push workflow. Never publish PR head commits. Configure the caller's validation and merging so only validated main history can be published.
+Validation-only calls have no package-write permission. Publishing validates the exact revision again and requires it to be on first-parent main history. For a same-workflow token-driven merge, call this workflow after that merge with the successful merge response's exact commit SHA. A push caused by GITHUB_TOKEN does not start another push workflow. Never publish PR head commits. Prefer a pinned reusable workflow commit in privileged callers.
+
+## Product Definition authoring contract
+
+- `project/vision.yaml` contains one `vision.description`.
+- Resource YAML documents contain `resources`, each with a unique `id`, a `kind`, and a mapping `spec`. The resource kind and specification contents are opaque to the workflow.
+- Decision YAML documents contain `decisions`, each with a unique `id`, `title`, and `rationale`.
+- Requirements are individual `project/requirements/<domain>/<ID>-<slug>/requirement.yaml` documents. Their `id` must match the directory and be unique; optional `resource` and `origin` must refer to declared resource and decision IDs. `enabled` is an optional boolean (default true). `title`, `description`, and `assurances` are optional.
+- Each assurance has a name and optional JSON-compatible parameters. The workflow does not enumerate assurance names, interpret resource kind schemas, or validate assurance-specific parameter semantics. Those belong to consumers.
+- A `behavior.gherkin` assurance identifies its suite via a unique lowercase 12-hex `suiteId` and a lowercase kebab-case `feature` filename beside its requirement. Every canonical feature is referenced exactly once and parses and compiles to executable Gherkin scenarios. Canonical and checkpoint-normalized executable scenarios are checked for matching identity and steps.
+- YAML uses unique string mapping keys and JSON-compatible values. Files must be regular tracked Git files; symlinks, submodules, unsafe paths and oversized inputs are rejected.
+
+Consumers must adhere to this contract. A structurally valid, correctly published package that a consumer cannot interpret is a consumer compatibility/validation failure, not a reason to require consumer tooling in the publication pipeline. An actual defect in generic validation or packaging belongs here.
 
 ## Package contract (formatVersion 1)
 
@@ -27,4 +47,4 @@ For a same-workflow token-driven merge, call this workflow after that merge with
 
 Consumers must verify metadata, hashes and suite declarations, and pin the resolved version for an evaluation. The package's GitHub registry must grant read access to consuming implementation repository workflows and AO's existing read credential. Use an exact-version package reference with GeneratePathProperty and link the appropriate feature.
 
-Run packaging regression tests with `python -m pip install PyYAML==6.0.3` and `python test_workflow.py -v`.
+Run packaging regression tests with `python -m pip install PyYAML==6.0.3 gherkin-official==43.1.2` and `python test_workflow.py -v`.
