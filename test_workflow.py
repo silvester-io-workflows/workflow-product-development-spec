@@ -100,6 +100,29 @@ class PackageTests(unittest.TestCase):
         self.commit()
         self.assertTrue(self.pack().exists())
 
+    def test_accept_sub_feature_directories(self):
+        nested = pathlib.Path("project/requirements/test/sub_feature/deep_feature/APP-002-nested")
+        nested.mkdir(parents=True)
+        nested.joinpath("requirement.yaml").write_text("id: APP-002\n")
+        self.commit()
+        self.assertTrue(self.pack().exists())
+
+    def test_reject_invalid_sub_feature_directory(self):
+        nested = pathlib.Path("project/requirements/test/Sub-Feature/APP-002-nested")
+        nested.mkdir(parents=True)
+        nested.joinpath("requirement.yaml").write_text("id: APP-002\n")
+        self.commit()
+        with self.assertRaisesRegex(ValueError, "lowercase snake_case"):
+            self.pack()
+
+    def test_reject_requirement_without_domain(self):
+        flat = pathlib.Path("project/requirements/APP-002-flat")
+        flat.mkdir(parents=True)
+        flat.joinpath("requirement.yaml").write_text("id: APP-002\n")
+        self.commit()
+        with self.assertRaisesRegex(ValueError, "expected project/requirements"):
+            self.pack()
+
     def test_reject_duplicate_suite(self):
         path = self.requirement.parent / "APP-002-demo"
         path.mkdir()
