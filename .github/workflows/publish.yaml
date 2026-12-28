@@ -1,0 +1,277 @@
+name: Publish Product Development Specification
+
+on:
+  workflow_call:
+    inputs:
+      revision:
+        description: Exact validated commit on the project repository's main branch.
+        required: true
+        type: string
+    outputs:
+      version:
+        description: Published immutable NuGet version.
+        value: ${{ jobs.publish.outputs.version }}
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  publish:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    outputs:
+      version: ${{ steps.pack.outputs.version }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.revision }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Confirm source is a main-branch commit
+        env:
+          REVISION: ${{ inputs.revision }}
+        run: |
+          set -euo pipefail
+          [[ "$REVISION" =~ ^[0-9a-f]{40}$ ]]
+          test "$(git rev-parse HEAD)" = "$REVISION"
+          # Only publish first-parent main history, not arbitrary PR heads.
+          git rev-list --first-parent refs/remotes/origin/main > "$RUNNER_TEMP/main-commits"
+          grep -Fxq "$REVISION" "$RUNNER_TEMP/main-commits"
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - run: python -m pip install PyYAML==6.0.3
+
+      - uses: actions/setup-dotnet@v6
+        with:
+          dotnet-version: "10.0.x"
+
+      - name: Create content-only NuGet package
+        id: pack
+        shell: bash
+        run: |
+          set -euo pipefail
+          python - "$RUNNER_TEMP/product-spec" <<'PYTHON'
+          import hashlib
+          import json
+          import os
+          import re
+          import subprocess
+          import sys
+          import xml.etree.ElementTree as ET
+          import zipfile
+          from pathlib import Path, PurePosixPath
+          from urllib.parse import quote
+
+          import yaml
+
+
+          def git(*args):
+              return subprocess.check_output(["git", *args])
+
+
+          def require(condition, message):
+              if not condition:
+                  raise ValueError(message)
+
+
+          def sha256(data):
+              return hashlib.sha256(data).hexdigest()
+
+
+          def normalize(feature):
+              # The canonical bytes stay untouched. Derive only the Reqnroll input,
+              # including the replay tag for checkpoint scenarios and backgrounds.
+              lines = feature.decode("utf-8").split("\n")
+              delimiter = None
+              headers = []
+              checkpoint_headers = set()
+              current = None
+              background = False
+              for index, line in enumerate(lines):
+                  content = line.removesuffix("\r")
+                  trimmed = content.lstrip(" \t")
+                  marker = next((value for value in ('"""', '```') if trimmed.startswith(value)), None)
+                  if marker:
+                      if delimiter is None:
+                          delimiter = marker
+                      elif delimiter == marker:
+                          delimiter = None
+                      continue
+                  if delimiter:
+                      continue
+                  require(not trimmed.startswith("@ao-visual-checkpoint"), "Reserved replay tag in canonical feature")
+                  if re.match(r"^[ \t]*(?:Scenario|Scenario Outline|Scenario Template)[ \t]*:", content):
+                      current = index
+                      headers.append(index)
+                      continue
+                  if re.match(r"^[ \t]*(?:Feature|Rule|Background)[ \t]*:", content):
+                      current = None
+                      continue
+                  if not re.match(r"^[ \t]*(?:Given|When|Then|And|But|\*)[ \t]+", content):
+                      continue
+                  executable = re.sub(r"[ \t]+\[CHECKPOINT\]$", "", content)
+                  require("[CHECKPOINT]" not in executable, "Checkpoint must appear once at the end of a step")
+                  if executable != content:
+                      lines[index] = executable + ("\r" if line.endswith("\r") else "")
+                      if current is None:
+                          background = True
+                      else:
+                          checkpoint_headers.add(current)
+              for index in reversed(headers):
+                  if background or index in checkpoint_headers:
+                      indentation = re.match(r"^[ \t]*", lines[index]).group()
+                      lines.insert(index, indentation + "@ao-visual-checkpoint")
+              return "\n".join(lines).encode("utf-8")
+
+
+          def pack(repository, output):
+              require(re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.-]*/application-[a-zA-Z0-9_.-]+-project", repository), "Expected an application-*-project repository")
+              owner, name = repository.split("/")
+              package_id = f"Ao.{owner}.{name}.ProductDefinition"
+              commit = git("rev-parse", "HEAD").decode().strip()
+              # First-parent height is stable on reruns and strictly increases on main.
+              # Do not publish from branches or rewrite main.
+              version = "1.0." + git("rev-list", "--first-parent", "--count", "HEAD").decode().strip()
+              entries = {}
+              seen = set()
+              for entry in git("ls-tree", "-r", "-z", "HEAD", "--", "project").split(b"\0"):
+                  if not entry:
+                      continue
+                  metadata, raw_path = entry.split(b"\t", 1)
+                  mode, kind, object_id = metadata.decode().split()
+                  path = raw_path.decode("utf-8")
+                  require(mode in ("100644", "100755") and kind == "blob", f"Not a regular Git file: {path}")
+                  require(all(part not in ("", ".", "..") for part in path.split("/")) and "\\" not in path and ":" not in path, f"Unsafe package path: {path}")
+                  require(path.casefold() not in seen, f"Case-colliding file: {path}")
+                  seen.add(path.casefold())
+                  data = git("cat-file", "blob", object_id)
+                  require(len(data) <= 4 * 1024 * 1024, f"File exceeds 4 MiB: {path}")
+                  entries[path] = data
+              require("project/vision.yaml" in entries, "Missing product vision")
+              suites = []
+              identifiers = set()
+              for path, data in sorted(entries.copy().items()):
+                  if not path.startswith("project/requirements/") or not path.endswith("/requirement.yaml"):
+                      continue
+                  requirement = yaml.safe_load(data)
+                  for assurance in requirement.get("assurances", []):
+                      if assurance["name"] != "behavior.gherkin":
+                          continue
+                      parameters = assurance["parameters"]
+                      identifier = parameters["suiteId"]
+                      filename = parameters["feature"]
+                      require(isinstance(identifier, str) and re.fullmatch(r"[0-9a-f]{12}", identifier), f"Invalid suite ID in {path}")
+                      require(identifier not in identifiers, f"Duplicate suite ID: {identifier}")
+                      identifiers.add(identifier)
+                      require(re.fullmatch(r"[a-z][a-z0-9]*(?:-[a-z0-9]+)*\.feature", filename), f"Invalid feature filename in {path}")
+                      feature_path = str(PurePosixPath(path).parent / filename)
+                      feature = entries[feature_path]
+                      require(0 < len(feature) <= 1024 * 1024 and b"\x00" not in feature, f"Invalid feature: {feature_path}")
+                      require(re.search(rb"(?m)^\s*Feature\s*:", feature) and re.search(rb"(?m)^\s*(Scenario|Scenario Outline)\s*:", feature), f"Invalid feature: {feature_path}")
+                      executable = normalize(feature)
+                      executable_path = f"specifications/{identifier}.feature"
+                      entries[executable_path] = executable
+                      if executable != feature:
+                          entries[f"specifications/{identifier}.canonical.feature"] = feature
+                      suites.append({"id": identifier, "path": feature_path, "sha256": sha256(feature), "executableSha256": sha256(executable)})
+              manifest = {"formatVersion": 1, "packageId": package_id, "version": version, "sourceRepository": repository, "sourceCommit": commit,
+                          "files": {path: sha256(data) for path, data in sorted(entries.items())}, "suites": sorted(suites, key=lambda suite: suite["id"])}
+              entries["specifications/manifest.json"] = json.dumps(manifest, sort_keys=True, separators=(",", ":")).encode()
+              namespace = "http://schemas.microsoft.com/packaging/2010/07/nuspec.xsd"
+              ET.register_namespace("", namespace)
+              package = ET.Element(f"{{{namespace}}}package")
+              metadata = ET.SubElement(package, f"{{{namespace}}}metadata")
+              for key, value in {"id": package_id, "version": version, "authors": owner, "description": "Canonical Product Definition specifications.", "requireLicenseAcceptance": "false"}.items():
+                  ET.SubElement(metadata, f"{{{namespace}}}{key}").text = value
+              ET.SubElement(metadata, f"{{{namespace}}}repository", {"type": "git", "url": f"https://github.com/{repository}.git", "commit": commit})
+              entries[f"{package_id}.nuspec"] = ET.tostring(package, encoding="utf-8")
+              entries["_rels/.rels"] = f'<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Type="http://schemas.microsoft.com/packaging/2010/07/manifest" Target="/{package_id}.nuspec" Id="R0"/></Relationships>'.encode()
+              types = ET.Element("Types", {"xmlns": "http://schemas.openxmlformats.org/package/2006/content-types"})
+              for path in sorted(entries):
+                  ET.SubElement(types, "Override", {"PartName": "/" + quote(path, safe="/"), "ContentType": "application/vnd.openxmlformats-package.relationships+xml" if path.endswith(".rels") else "application/octet-stream"})
+              entries["[Content_Types].xml"] = ET.tostring(types, encoding="utf-8")
+              require(sum(map(len, entries.values())) <= 64 * 1024 * 1024, "Package exceeds 64 MiB uncompressed")
+              output.mkdir(parents=True, exist_ok=True)
+              artifact = output / f"{package_id}.{version}.nupkg"
+              with zipfile.ZipFile(artifact, "w") as archive:
+                  for path, data in sorted(entries.items()):
+                      info = zipfile.ZipInfo(path)
+                      info.compress_type = zipfile.ZIP_DEFLATED
+                      archive.writestr(info, data)
+              return artifact
+
+
+          if __name__ == "__main__":
+              print(pack(os.environ["GITHUB_REPOSITORY"], Path(sys.argv[1])))
+          PYTHON
+          packages=("$RUNNER_TEMP/product-spec/"*.nupkg)
+          test "${#packages[@]}" -eq 1
+          echo "package=${packages[0]}" >> "$GITHUB_OUTPUT"
+          echo "version=1.0.$(git rev-list --first-parent --count HEAD)" >> "$GITHUB_OUTPUT"
+
+      - name: Publish to the caller's GitHub Packages registry
+        env:
+          NUGET_AUTH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PACKAGE: ${{ steps.pack.outputs.package }}
+        run: |
+          dotnet nuget push "$PACKAGE" --source "https://nuget.pkg.github.com/$GITHUB_REPOSITORY_OWNER/index.json" \
+            --api-key "$NUGET_AUTH_TOKEN" --skip-duplicate
+
+      - name: Verify the registry contains exactly the published payload
+        env:
+          NUGET_AUTH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PACKAGE: ${{ steps.pack.outputs.package }}
+        run: |
+          python - "$PACKAGE" <<'PYTHON'
+          import base64
+          import json
+          import os
+          import sys
+          import time
+          import urllib.error
+          import urllib.request
+          import zipfile
+          from io import BytesIO
+          from pathlib import Path
+          from urllib.parse import urlparse
+
+
+          def download(url):
+              address = urlparse(url)
+              if address.scheme != "https" or address.hostname != "nuget.pkg.github.com":
+                  raise ValueError("Unexpected GitHub Packages endpoint")
+              authorization = base64.b64encode(f'{os.environ["GITHUB_ACTOR"]}:{os.environ["NUGET_AUTH_TOKEN"]}'.encode()).decode()
+              request = urllib.request.Request(url)
+              request.add_unredirected_header("Authorization", "Basic " + authorization)
+              with urllib.request.urlopen(request, timeout=30) as response:
+                  return response.read(64 * 1024 * 1024 + 1)
+
+
+          with zipfile.ZipFile(sys.argv[1]) as expected:
+              manifest = json.loads(expected.read("specifications/manifest.json"))
+              package = manifest["packageId"].lower()
+              version = manifest["version"]
+              index = json.loads(download(f'https://nuget.pkg.github.com/{os.environ["GITHUB_REPOSITORY_OWNER"]}/index.json'))
+              base = next(resource["@id"] for resource in index["resources"] if "PackageBaseAddress/3.0.0" in ([resource["@type"]] if isinstance(resource["@type"], str) else resource["@type"]))
+              url = f"{base.rstrip('/')}/{package}/{version}/{package}.{version}.nupkg"
+              for attempt in range(10):
+                  try:
+                      content = download(url)
+                      break
+                  except urllib.error.HTTPError as error:
+                      if error.code != 404 or attempt == 9:
+                          raise
+                      time.sleep(3)
+              with zipfile.ZipFile(BytesIO(content)) as actual:
+                  if sorted(actual.namelist()) != sorted(expected.namelist()):
+                      raise ValueError("Published archive entries differ")
+                  for path in expected.namelist():
+                      if expected.read(path) != actual.read(path):
+                          raise ValueError("Conflicting immutable package entry: " + path)
+          print("Published package contents verified")
+          PYTHON
