@@ -191,8 +191,8 @@ jobs:
                       parts = PurePosixPath(path).parts
                       require(len(parts) >= 5 and parts[-1] == "requirement.yaml",
                               f"{path}: expected project/requirements/<domain>[/<sub-feature>...]/<ID>-<slug>/requirement.yaml")
-                      require(all(re.fullmatch(r"[a-z][a-z0-9]*(?:_[a-z0-9]+)*", part) for part in parts[3:-2]),
-                              f"{path}: sub-feature directories must be lowercase snake_case")
+                      require(all(re.fullmatch(r"(?:[0-9]{2}_)?[a-z][a-z0-9]*(?:_[a-z0-9]+)*", part) for part in parts[3:-2]),
+                              f"{path}: sub-feature directories must be lowercase snake_case, optionally prefixed with a two-digit number (NN_)")
                       match = re.fullmatch(r"([A-Z]{2,}-[0-9]{3,})-[a-z0-9]+(?:-[a-z0-9]+)*", parts[-2])
                       require(match is not None, f"{path}: invalid requirement directory")
                       mapping(document, {"id"}, {"title", "origin", "resource", "description", "enabled", "assurances"}, path)
