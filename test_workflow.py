@@ -139,6 +139,34 @@ class PackageTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "Duplicate suite ID"):
             self.pack()
 
+    def test_accept_assurance_repair_policy(self):
+        pathlib.Path("project/assurance-repair.yaml").write_text(
+            "assuranceRepair:\n  enabled: true\n  maxRepairAttemptsPerRevision: 2\n"
+            "  repairableClassifications:\n  - sandbox-startup\n  - workspace-provisioning\n")
+        self.commit()
+        self.assertTrue(self.pack().exists())
+
+    def test_reject_unknown_assurance_repair_classification(self):
+        pathlib.Path("project/assurance-repair.yaml").write_text(
+            "assuranceRepair:\n  enabled: true\n  repairableClassifications:\n  - registry-quota\n")
+        self.commit()
+        with self.assertRaisesRegex(ValueError, "unknown assuranceRepair classification"):
+            self.pack()
+
+    def test_reject_duplicate_assurance_repair_declaration(self):
+        pathlib.Path("project/assurance-repair.yaml").write_text("assuranceRepair:\n  enabled: true\n")
+        pathlib.Path("project/policy.yaml").write_text("assuranceRepair:\n  enabled: true\n")
+        self.commit()
+        with self.assertRaisesRegex(ValueError, "assuranceRepair must be declared once"):
+            self.pack()
+
+    def test_reject_out_of_range_assurance_repair_budget(self):
+        pathlib.Path("project/assurance-repair.yaml").write_text(
+            "assuranceRepair:\n  enabled: true\n  maxRepairAttemptsPerRevision: 11\n")
+        self.commit()
+        with self.assertRaisesRegex(ValueError, "between 1 and 10"):
+            self.pack()
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -183,6 +183,7 @@ jobs:
               require("project/vision.yaml" in entries, "Missing project/vision.yaml")
               requirements, resources, decisions = {}, {}, {}
               vision = None
+              repair = None
               for path, data in sorted(entries.items()):
                   if not path.lower().endswith((".yaml", ".yml")):
                       continue
@@ -208,12 +209,25 @@ jobs:
                       requirements[identifier] = (path, document)
                       continue
 
-                  mapping(document, set(), {"vision", "decisions", "resources", "requirements"}, path)
+                  mapping(document, set(), {"vision", "decisions", "resources", "requirements", "assuranceRepair"}, path)
                   require(not document.get("requirements", []), f"{path}: nested requirements are not permitted")
                   if "vision" in document:
                       require(vision is None and path == "project/vision.yaml", f"{path}: vision must be declared once in project/vision.yaml")
                       vision = mapping(document["vision"], {"description"}, set(), path + " vision")
                       string(vision["description"], path + " vision description")
+                  if "assuranceRepair" in document:
+                    # ADR-015 reconciler policy: never an assurance, declared at most once.
+                    require(repair is None, f"{path}: assuranceRepair must be declared once")
+                    repair = mapping(document["assuranceRepair"], {"enabled"}, {"maxRepairAttemptsPerRevision", "repairableClassifications"}, path + " assuranceRepair")
+                    require(isinstance(repair["enabled"], bool), f"{path}: assuranceRepair.enabled must be boolean")
+                    attempts = repair.get("maxRepairAttemptsPerRevision", 2)
+                    require(isinstance(attempts, int) and not isinstance(attempts, bool) and 1 <= attempts <= 10,
+                            f"{path}: assuranceRepair.maxRepairAttemptsPerRevision must be an integer between 1 and 10")
+                    classifications = sequence(repair.get("repairableClassifications", []), path + " assuranceRepair classifications")
+                    require(all(isinstance(item, str) for item in classifications), f"{path}: assuranceRepair classifications must be strings")
+                    require(all(item in ("sandbox-startup", "workspace-provisioning", "toolchain-unavailable") for item in classifications),
+                            f"{path}: unknown assuranceRepair classification")
+                    require(len(set(classifications)) == len(classifications), f"{path}: duplicate assuranceRepair classification")
                   for resource in sequence(document.get("resources", []), path + " resources"):
                       mapping(resource, {"id", "kind", "spec"}, {"requirements"}, path + " resource")
                       identifier = string(resource["id"], path + " resource ID")
