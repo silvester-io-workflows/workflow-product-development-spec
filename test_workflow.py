@@ -62,6 +62,56 @@ class PackageTests(unittest.TestCase):
         with zipfile.ZipFile(second) as package:
             self.assertEqual(manifest["suites"], json.loads(package.read("specifications/manifest.json"))["suites"])
 
+    def write_ruleset(self, tags="@rule-answer", second_tags="@rule-refuse", extra_rule=None):
+        rules = {"answer": "Answers reach the requester.", "refuse": "Refusals reach the requester."}
+        if extra_rule is not None:
+            rules["missing"] = extra_rule
+        self.requirement.joinpath("requirement.yaml").write_text(yaml.safe_dump({
+            "id": "APP-001",
+            "assurances": [{"name": "behavior.ruleset", "parameters": {
+                "rulesetId": "123456abcdef", "rules": rules,
+                "suites": [{"suiteId": "abcdef123456", "feature": "browser.feature"},
+                           {"suiteId": "abcdef123457", "feature": "refuse.feature"}]
+            }}]
+        }))
+        self.feature.write_text(f"Feature: Answer\n  {tags}\n  Scenario: Answer\n    Given a request\n    Then it is answered\n")
+        self.requirement.joinpath("refuse.feature").write_text(f"Feature: Refuse\n  {second_tags}\n  Scenario: Refuse\n    Given a request\n    Then it is refused\n")
+        self.commit()
+
+    def test_ruleset_packages_all_nested_suites(self):
+        self.write_ruleset()
+        with zipfile.ZipFile(self.pack()) as package:
+            manifest = json.loads(package.read("specifications/manifest.json"))
+            self.assertEqual(["abcdef123456", "abcdef123457"], [suite["id"] for suite in manifest["suites"]])
+            self.assertIn(b"@rule-answer", package.read("specifications/abcdef123456.feature"))
+            self.assertIn(b"@rule-refuse", package.read("specifications/abcdef123457.feature"))
+
+    def test_ruleset_rejects_unknown_rule(self):
+        self.write_ruleset(tags="@rule-unknown")
+        with self.assertRaisesRegex(ValueError, "unknown rules"):
+            self.pack()
+
+    def test_ruleset_rejects_untagged_scenario(self):
+        self.write_ruleset(tags="@other")
+        with self.assertRaisesRegex(ValueError, "no @rule-"):
+            self.pack()
+
+    def test_ruleset_rejects_uncovered_rule(self):
+        self.write_ruleset(extra_rule="This rule must be covered.")
+        with self.assertRaisesRegex(ValueError, "uncovered rules"):
+            self.pack()
+
+    def test_ruleset_rejects_duplicate_nested_suite(self):
+        self.write_ruleset()
+        requirement = self.requirement / "requirement.yaml"
+        contents = yaml.safe_load(requirement.read_text())
+        contents["assurances"].append({"name": "behavior.gherkin", "parameters": {
+            "suiteId": "abcdef123456", "feature": "browser.feature"}})
+        requirement.write_text(yaml.safe_dump(contents))
+        self.commit()
+        with self.assertRaisesRegex(ValueError, "Duplicate suite ID"):
+            self.pack()
+
     def test_reject_symlink(self):
         pathlib.Path("project/link").symlink_to("vision.yaml")
         self.commit()
