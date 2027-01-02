@@ -268,6 +268,7 @@ jobs:
                   require(before["name"] == after["name"] and len(before["steps"]) == len(after["steps"]), f"{path}: checkpoint normalization changed scenario identity")
                   for original, transformed in zip(before["steps"], after["steps"]):
                       require(re.sub(r"[ \t]+\[CHECKPOINT\]$", "", original["text"]) == transformed["text"], f"{path}: checkpoint normalization changed step text")
+              return raw
 
 
 
@@ -297,31 +298,59 @@ jobs:
               requirements = validate_structure(entries)
               suites = []
               identifiers = set()
+              ruleset_identifiers = set()
               referenced_features = set()
+
+              def package_suite(path, parameters, rules=None):
+                  require(isinstance(parameters, dict) and {"suiteId", "feature"} <= parameters.keys(), f"{path}: Gherkin requires suiteId and feature")
+                  identifier = parameters["suiteId"]
+                  filename = parameters["feature"]
+                  require(isinstance(identifier, str) and re.fullmatch(r"[0-9a-f]{12}", identifier), f"Invalid suite ID in {path}")
+                  require(identifier not in identifiers, f"Duplicate suite ID: {identifier}")
+                  identifiers.add(identifier)
+                  require(isinstance(filename, str) and re.fullmatch(r"[a-z][a-z0-9]*(?:-[a-z0-9]+)*\.feature", filename), f"Invalid feature filename in {path}")
+                  feature_path = str(PurePosixPath(path).parent / filename)
+                  require(feature_path in entries and feature_path not in referenced_features, f"{path}: missing or multiply referenced Gherkin feature {feature_path}")
+                  referenced_features.add(feature_path)
+                  feature = entries[feature_path]
+                  require(0 < len(feature) <= 1024 * 1024 and b"\x00" not in feature, f"Invalid feature: {feature_path}")
+                  executable = normalize(feature)
+                  pickles = validate_executable(feature, executable, feature_path)
+                  covered = set()
+                  if rules is not None:
+                      for pickle in pickles:
+                          tags = {tag["name"][6:] for tag in pickle["tags"] if tag["name"].startswith("@rule-")}
+                          require(tags, f"{feature_path}: scenario '{pickle['name']}' has no @rule-<id> reference")
+                          require(tags <= rules, f"{feature_path}: unknown rules {sorted(tags - rules)}")
+                          covered.update(tags)
+                  executable_path = f"specifications/{identifier}.feature"
+                  entries[executable_path] = executable
+                  if executable != feature:
+                      entries[f"specifications/{identifier}.canonical.feature"] = feature
+                  suites.append({"id": identifier, "path": feature_path, "sha256": sha256(feature), "executableSha256": sha256(executable)})
+                  return covered
+
               for path, requirement in requirements:
                   for assurance in requirement.get("assurances", []):
-                      if assurance["name"] != "behavior.gherkin":
-                          continue
-                      parameters = assurance.get("parameters")
-                      require(isinstance(parameters, dict) and {"suiteId", "feature"} <= parameters.keys(), f"{path}: Gherkin requires suiteId and feature")
-                      identifier = parameters["suiteId"]
-                      filename = parameters["feature"]
-                      require(isinstance(identifier, str) and re.fullmatch(r"[0-9a-f]{12}", identifier), f"Invalid suite ID in {path}")
-                      require(identifier not in identifiers, f"Duplicate suite ID: {identifier}")
-                      identifiers.add(identifier)
-                      require(re.fullmatch(r"[a-z][a-z0-9]*(?:-[a-z0-9]+)*\.feature", filename), f"Invalid feature filename in {path}")
-                      feature_path = str(PurePosixPath(path).parent / filename)
-                      require(feature_path in entries and feature_path not in referenced_features, f"{path}: missing or multiply referenced Gherkin feature {feature_path}")
-                      referenced_features.add(feature_path)
-                      feature = entries[feature_path]
-                      require(0 < len(feature) <= 1024 * 1024 and b"\x00" not in feature, f"Invalid feature: {feature_path}")
-                      executable = normalize(feature)
-                      validate_executable(feature, executable, feature_path)
-                      executable_path = f"specifications/{identifier}.feature"
-                      entries[executable_path] = executable
-                      if executable != feature:
-                          entries[f"specifications/{identifier}.canonical.feature"] = feature
-                      suites.append({"id": identifier, "path": feature_path, "sha256": sha256(feature), "executableSha256": sha256(executable)})
+                      if assurance["name"] == "behavior.gherkin":
+                          package_suite(path, assurance.get("parameters"))
+                      elif assurance["name"] == "behavior.ruleset":
+                          parameters = mapping(assurance.get("parameters"), {"rulesetId", "rules", "suites"}, set(), path + " ruleset")
+                          identifier = parameters["rulesetId"]
+                          require(isinstance(identifier, str) and re.fullmatch(r"[0-9a-f]{12}", identifier), f"Invalid ruleset ID in {path}")
+                          require(identifier not in ruleset_identifiers, f"Duplicate ruleset ID: {identifier}")
+                          ruleset_identifiers.add(identifier)
+                          rules = parameters["rules"]
+                          require(isinstance(rules, dict) and rules, f"{path}: ruleset rules must be a nonempty mapping")
+                          for rule, statement in rules.items():
+                              require(re.fullmatch(r"[a-z][a-z0-9]*(?:-[a-z0-9]+)*", rule), f"{path}: invalid rule identifier {rule}")
+                              string(statement, f"{path}: rule {rule}")
+                          members = sequence(parameters["suites"], path + " ruleset suites")
+                          require(members, f"{path}: a ruleset must contain at least one Gherkin suite")
+                          covered = set()
+                          for member in members:
+                              covered.update(package_suite(path, member, set(rules)))
+                          require(covered == set(rules), f"{path}: ruleset {identifier} has uncovered rules {sorted(set(rules) - covered)}")
               require(referenced_features == {path for path in entries if path.startswith("project/") and path.endswith(".feature")}, "Unreferenced canonical feature file")
               manifest = {"formatVersion": 1, "packageId": package_id, "version": version, "sourceRepository": repository, "sourceCommit": commit,
                           "files": {path: sha256(data) for path, data in sorted(entries.items())}, "suites": sorted(suites, key=lambda suite: suite["id"])}
